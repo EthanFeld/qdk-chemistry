@@ -32,7 +32,17 @@ include( FetchContent )
 
   FetchContent_MakeAvailable( blaspp )
   FetchContent_MakeAvailable( lapackpp )
-  target_compile_definitions( lapackpp PUBLIC LAPACK_COMPLEX_CPP )
+  # The fetched BLAS++/LAPACK++ path can miss the OpenBLAS Fortran mangling
+  # define under Linux, which breaks lapackpp compilation.
+  target_compile_definitions( blaspp PUBLIC BLAS_FORTRAN_ADD_ FORTRAN_ADD_ )
+  target_compile_definitions(
+    lapackpp
+    PUBLIC
+      LAPACK_COMPLEX_CPP
+      BLAS_FORTRAN_ADD_
+      LAPACK_FORTRAN_ADD_
+      FORTRAN_ADD_
+  )
 endif()
 
 add_library( lobpcgxx INTERFACE )

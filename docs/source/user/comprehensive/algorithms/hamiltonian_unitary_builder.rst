@@ -10,8 +10,8 @@ Overview
 Building unitary from Hamiltonian — such as the Hamiltonian simulation unitary :math:`U(t) = e^{-iHt}` or block encoding unitary :math:`U = \frac{H}{\|H\|}` — is a central subroutine in many quantum algorithms.
 The :class:`~qdk_chemistry.algorithms.HamiltonianUnitaryBuilder` provides a unified interface for methods that construct this operator from a :class:`~qdk_chemistry.data.QubitHamiltonian`.
 
-QDK/Chemistry currently provides Trotter-Suzuki product formulas for this task.
-These decompose :math:`e^{-iHt}` into a sequence of elementary Pauli rotations :math:`e^{-i\theta P}` that can be directly implemented as quantum gates, with controllable approximation error via the Trotter order and number of time divisions :cite:`Suzuki1992`.
+QDK/Chemistry currently provides deterministic product-formula builders including Trotter-Suzuki and Zassenhaus expansions for this task.
+These decompose :math:`e^{-iHt}` into a sequence of elementary Pauli rotations :math:`e^{-i\theta P}` that can be directly implemented as quantum gates, with controllable approximation error via the product-formula order and number of time divisions :cite:`Suzuki1992,Casas2012`.
 The resulting :class:`~qdk_chemistry.data.UnitaryRepresentation` objects wrap a ``PauliProductFormulaContainer`` — a list of exponentiated Pauli terms with a repetition count.
 
 
@@ -53,6 +53,13 @@ See `Available implementations`_ below for implementation-specific options.
       :language: python
       :start-after: # start-cell-configure-trotter
       :end-before: # end-cell-configure-trotter
+
+.. tab:: Python API
+
+   .. literalinclude:: ../../../_static/examples/python/hamiltonian_unitary_builder.py
+      :language: python
+      :start-after: # start-cell-configure-zassenhaus
+      :end-before: # end-cell-configure-zassenhaus
 
 .. rubric:: Running the builder
 
@@ -141,6 +148,52 @@ When both ``num_divisions`` and ``target_accuracy`` are specified, the builder u
    * - ``weight_threshold``
      - float
      - Coefficient threshold below which Pauli terms are discarded. Default is 1e-12.
+
+.. _zassenhaus-builder:
+
+Zassenhaus product formula
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. rubric:: Factory name: ``"zassenhaus"``
+
+The Zassenhaus expansion factorises the exponential of a sum into exponentials of grouped generators plus explicit nested-commutator corrections :cite:`Wilcox1967,Casas2012`.
+For a decomposition :math:`H = A + B`, QDK/Chemistry applies the truncated expansion to the anti-Hermitian generators :math:`X = -iAt` and :math:`Y = -iBt`:
+
+.. math::
+
+   e^{X + Y} = e^X e^Y e^{C_2} e^{C_3} e^{C_4} \cdots
+
+where the first correction exponents are
+
+.. math::
+
+   C_2 = -\tfrac{1}{2}[X,Y],
+   \qquad
+   C_3 = \tfrac{1}{3}[Y,[X,Y]] + \tfrac{1}{6}[X,[X,Y]].
+
+QDK/Chemistry currently supports truncation orders 1 through 4.
+As with Trotter-Suzuki, the total evolution time can be split into ``num_divisions`` equal slices and the per-slice product repeated.
+When a :class:`~qdk_chemistry.data.QubitHamiltonian` carries a populated ``term_partition``, Zassenhaus consumes the same grouped schedule described below and applies the correction terms between group aggregates.
+
+Order 4 uses a symmetric split for the quadratic correction so the generated Pauli rotation schedule remains time-reversal symmetric, while higher-order nested commutators are emitted in matrix order.
+
+.. rubric:: Settings
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 15 60
+
+   * - Setting
+     - Type
+     - Description
+   * - ``order``
+     - int
+     - Zassenhaus truncation order. Supported values are 1, 2, 3, and 4. Default is 2.
+   * - ``num_divisions``
+     - int
+     - Explicit number of Zassenhaus slices. When set to 0 (default), one slice is used.
+   * - ``weight_threshold``
+     - float
+     - Absolute threshold used to prune small Pauli coefficients in grouped sums and nested commutators. Default is 1e-12.
 
 
 Consuming term partitions

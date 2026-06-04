@@ -25,6 +25,16 @@ trotter.settings().set("error_bound", "commutator")
 ################################################################################
 
 ################################################################################
+# start-cell-configure-zassenhaus
+# Configure a fourth-order Zassenhaus builder with explicit time slicing
+zassenhaus = create("hamiltonian_unitary_builder", "zassenhaus")
+zassenhaus.settings().set("order", 4)
+zassenhaus.settings().set("num_divisions", 16)
+zassenhaus.settings().set("weight_threshold", 1e-12)
+# end-cell-configure-zassenhaus
+################################################################################
+
+################################################################################
 # start-cell-configure-qdrift
 # Configure qDRIFT with a fixed seed for reproducibility
 qdrift = create("hamiltonian_unitary_builder", "qdrift")
@@ -92,6 +102,6 @@ from qdk_chemistry.algorithms import registry
 
 # List all registered time evolution builder implementations
 implementations = registry.available("hamiltonian_unitary_builder")
-print(implementations)  # e.g. ['trotter', 'qdrift', 'partially_randomized']
+print(implementations)  # e.g. ['trotter', 'zassenhaus', 'qdrift', 'partially_randomized']
 # end-cell-list-implementations
 ################################################################################
