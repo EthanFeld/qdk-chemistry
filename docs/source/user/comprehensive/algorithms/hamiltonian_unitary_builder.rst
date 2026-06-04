@@ -49,12 +49,14 @@ See `Available implementations`_ below for implementation-specific options.
 
 .. tab:: Python API
 
+   Trotter-Suzuki example:
+
    .. literalinclude:: ../../../_static/examples/python/hamiltonian_unitary_builder.py
       :language: python
       :start-after: # start-cell-configure-trotter
       :end-before: # end-cell-configure-trotter
 
-.. tab:: Python API
+   Zassenhaus example:
 
    .. literalinclude:: ../../../_static/examples/python/hamiltonian_unitary_builder.py
       :language: python
@@ -199,7 +201,7 @@ Order 4 uses a symmetric split for the quadratic correction so the generated Pau
 Consuming term partitions
 -------------------------
 
-When the input :class:`~qdk_chemistry.data.QubitHamiltonian` carries a populated :attr:`~qdk_chemistry.data.QubitHamiltonian.term_partition`, the Trotter builder consumes it directly:
+When the input :class:`~qdk_chemistry.data.QubitHamiltonian` carries a populated :attr:`~qdk_chemistry.data.QubitHamiltonian.term_partition`, the product-formula builders consume it directly:
 
 * :class:`~qdk_chemistry.data.LayeredPartition` (group → layer → index) is used as-is — the outer level controls the Strang/Suzuki splitting and each inner layer becomes one parallelisable sub-step.
 * :class:`~qdk_chemistry.data.FlatPartition` (group → index) is interpreted as a layered partition with one layer per group.

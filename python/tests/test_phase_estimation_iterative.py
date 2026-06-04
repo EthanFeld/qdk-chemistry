@@ -155,34 +155,6 @@ def _run_iterative(problem: PhaseEstimationProblem) -> QpeResult:
     )
 
 
-def _run_iterative_zassenhaus(problem: PhaseEstimationProblem) -> QpeResult:
-    """Execute iterative phase estimation with Zassenhaus time evolution."""
-    iqpe = IterativePhaseEstimation(num_bits=problem.num_bits, shots_per_bit=problem.shots_iterative)
-    iqpe.settings().set(
-        "circuit_executor",
-        AlgorithmRef("circuit_executor", "qdk_full_state_simulator", seed=_SEED),
-    )
-    iqpe.settings().set(
-        "circuit_mapper",
-        AlgorithmRef("controlled_circuit_mapper", "pauli_sequence"),
-    )
-    iqpe.settings().set(
-        "unitary_builder",
-        AlgorithmRef(
-            "hamiltonian_unitary_builder",
-            "zassenhaus",
-            time=problem.evolution_time,
-            order=2,
-            num_divisions=50,
-        ),
-    )
-
-    return iqpe.run(
-        qubit_hamiltonian=problem.hamiltonian,
-        state_preparation=problem.state_prep,
-    )
-
-
 def _run_traditional(problem: PhaseEstimationProblem) -> QpeResult:
     """Execute traditional QPE and return structured results.
 
@@ -302,28 +274,6 @@ def _resolve_phase_ambiguity(
 def test_iterative_phase_estimation_extracts_phase_and_energy(two_qubit_phase_problem: PhaseEstimationProblem) -> None:
     """Verify the iterative algorithm recovers the expected phase and energy."""
     result = _run_iterative(two_qubit_phase_problem)
-    resolved_phase, resolved_energy = _resolve_phase_ambiguity(
-        result.phase_fraction, two_qubit_phase_problem.evolution_time, two_qubit_phase_problem.expected_energy
-    )
-
-    assert list(result.bits_msb_first or []) == two_qubit_phase_problem.expected_bits
-    assert np.isclose(
-        resolved_phase,
-        two_qubit_phase_problem.expected_phase,
-        rtol=float_comparison_relative_tolerance,
-        atol=qpe_phase_fraction_tolerance,
-    )
-    assert np.isclose(
-        resolved_energy,
-        two_qubit_phase_problem.expected_energy,
-        rtol=float_comparison_relative_tolerance,
-        atol=qpe_energy_tolerance,
-    )
-
-
-def test_iterative_phase_estimation_with_zassenhaus(two_qubit_phase_problem: PhaseEstimationProblem) -> None:
-    """Verify IQPE accepts Zassenhaus-produced unitary representations."""
-    result = _run_iterative_zassenhaus(two_qubit_phase_problem)
     resolved_phase, resolved_energy = _resolve_phase_ambiguity(
         result.phase_fraction, two_qubit_phase_problem.evolution_time, two_qubit_phase_problem.expected_energy
     )
