@@ -22,13 +22,14 @@ import scipy.optimize
 
 from qdk_chemistry.algorithms.hamiltonian_unitary_builder.base import TimeEvolutionBuilder, TimeEvolutionSettings
 from qdk_chemistry.algorithms.hamiltonian_unitary_builder.time_evolution._grouping import GroupedPauliEvolutionMixin
+from qdk_chemistry.algorithms.hamiltonian_unitary_builder.time_evolution.qdrift import QDrift
 from qdk_chemistry.data import QubitHamiltonian, UnitaryRepresentation
 from qdk_chemistry.data.unitary_representation.containers.pauli_product_formula import (
     ExponentiatedPauliTerm,
     PauliProductFormulaContainer,
 )
 from qdk_chemistry.utils import Logger
-from qdk_chemistry.utils.pauli_commutation import commutator, do_pauli_labels_commute
+from qdk_chemistry.utils.pauli_commutation import commutator, do_pauli_labels_commute, get_commutation_checker
 from qdk_chemistry.utils.pauli_matrix import pauli_to_dense_matrix
 
 __all__: list[str] = ["Zassenhaus", "ZassenhausSettings"]
@@ -58,6 +59,19 @@ class ZassenhausSettings(TimeEvolutionSettings):
             1e-12,
             "Absolute threshold for pruning small Pauli coefficients in nested commutators.",
         )
+        self._set_default(
+            "merge_duplicate_terms",
+            "bool",
+            True,
+            "Fuse identical Pauli terms within consecutive commuting runs to reduce circuit depth.",
+        )
+        self._set_default(
+            "commutation_type",
+            "string",
+            "general",
+            "Commutation check for duplicate fusion: 'qubit_wise' or 'general'.",
+            ["qubit_wise", "general"],
+        )
 
 
 class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
@@ -70,6 +84,8 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         time: float = 0.0,
         num_divisions: int = 0,
         weight_threshold: float = 1e-12,
+        merge_duplicate_terms: bool = True,
+        commutation_type: str = "general",
         power: int = 1,
         power_strategy: str = "repeat",
     ):
@@ -82,6 +98,8 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         self._settings.set("order", order)
         self._settings.set("num_divisions", num_divisions)
         self._settings.set("weight_threshold", weight_threshold)
+        self._settings.set("merge_duplicate_terms", merge_duplicate_terms)
+        self._settings.set("commutation_type", commutation_type)
 
     def _run_impl(self, qubit_hamiltonian: QubitHamiltonian) -> UnitaryRepresentation:
         """Construct the unitary representation using Zassenhaus recursion."""
@@ -132,7 +150,11 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
             return []
 
         matrix_order_terms = self._zassenhaus_groups_matrix_order(active_groups, time=time, order=order, atol=atol)
-        return list(reversed(matrix_order_terms))
+        step_terms = list(reversed(matrix_order_terms))
+        if self._settings.get("merge_duplicate_terms"):
+            commute_fn = get_commutation_checker(self._settings.get("commutation_type"))
+            step_terms = QDrift._merge_duplicate_terms(step_terms, commute_fn=commute_fn)
+        return step_terms
 
     def _group_terms(
         self,
@@ -368,36 +390,19 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
 
         angle_tol = max(atol, 100 * np.finfo(float).eps)
         target = scipy.linalg.expm(time_scale * exponent.to_matrix())
-        candidate_labels = list(exponent.pauli_strings) + list(reversed(exponent.pauli_strings))
-        candidate_terms = [
-            ExponentiatedPauliTerm(pauli_term=self._pauli_label_to_map(label), angle=0.0) for label in candidate_labels
-        ]
-        paulis = [pauli_to_dense_matrix([label], np.array([1.0], dtype=complex)) for label in candidate_labels]
-        initial = np.asarray(
-            [float((1j * time_scale * complex(coeff)).real) for coeff in exponent.coefficients]
-            + [0.0] * len(exponent.coefficients),
-            dtype=float,
-        )
-
-        def _build(angles: np.ndarray) -> np.ndarray:
-            unitary = np.eye(target.shape[0], dtype=complex)
-            for pauli, angle in zip(paulis, angles, strict=True):
-                if abs(angle) <= angle_tol:
-                    continue
-                unitary = unitary @ scipy.linalg.expm(-1j * angle * pauli)
-            return unitary
-
-        def _residual(angles: np.ndarray) -> np.ndarray:
-            delta = _build(angles) - target
-            return np.concatenate([delta.real.ravel(), delta.imag.ravel()])
+        # Re-optimize the existing symmetric split instead of expanding the basis.
+        # This mirrors the repo's general preference for exact schedule compaction:
+        # improve angles first, then fuse duplicates only when algebraically safe.
+        candidate_terms = [ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=0.0) for term in terms]
+        initial = np.asarray([term.angle for term in terms], dtype=float)
 
         try:
-            result = scipy.optimize.least_squares(
-                _residual,
-                initial,
-                xtol=1e-12,
-                ftol=1e-12,
-                gtol=1e-12,
+            result, residual_norm = self._solve_refined_angles(
+                exponent=exponent,
+                target=target,
+                terms=candidate_terms,
+                initial=initial,
+                angle_tol=angle_tol,
                 max_nfev=200,
             )
         except Exception as exc:
@@ -407,7 +412,6 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
             )
             return terms
 
-        residual_norm = np.linalg.norm(_residual(result.x))
         if not result.success:
             Logger.warn(
                 "Zassenhaus correction refinement did not converge; using provisional symmetric split instead. "
@@ -426,7 +430,112 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
             if abs(angle) <= angle_tol:
                 continue
             refined.append(ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=float(angle)))
-        return refined
+        return self._prune_refined_terms(
+            exponent=exponent,
+            target=target,
+            refined=refined,
+            angle_tol=angle_tol,
+            atol=atol,
+        )
+
+    def _solve_refined_angles(
+        self,
+        *,
+        exponent: QubitHamiltonian,
+        target: np.ndarray,
+        terms: list[ExponentiatedPauliTerm],
+        initial: np.ndarray,
+        angle_tol: float,
+        max_nfev: int,
+    ) -> tuple[scipy.optimize.OptimizeResult, float]:
+        """Solve for Pauli rotation angles reproducing a target unitary."""
+        candidate_labels = [self._pauli_map_to_label(term.pauli_term, exponent.num_qubits) for term in terms]
+        paulis = [pauli_to_dense_matrix([label], np.array([1.0], dtype=complex)) for label in candidate_labels]
+
+        def _build(angles: np.ndarray) -> np.ndarray:
+            unitary = np.eye(target.shape[0], dtype=complex)
+            for pauli, angle in zip(paulis, angles, strict=True):
+                if abs(angle) <= angle_tol:
+                    continue
+                unitary = unitary @ scipy.linalg.expm(-1j * angle * pauli)
+            return unitary
+
+        def _residual(angles: np.ndarray) -> np.ndarray:
+            delta = _build(angles) - target
+            return np.concatenate([delta.real.ravel(), delta.imag.ravel()])
+
+        result = scipy.optimize.least_squares(
+            _residual,
+            initial,
+            xtol=1e-12,
+            ftol=1e-12,
+            gtol=1e-12,
+            max_nfev=max_nfev,
+        )
+        residual_norm = np.linalg.norm(_residual(result.x))
+        return result, residual_norm
+
+    def _prune_refined_terms(
+        self,
+        *,
+        exponent: QubitHamiltonian,
+        target: np.ndarray,
+        refined: list[ExponentiatedPauliTerm],
+        angle_tol: float,
+        atol: float,
+    ) -> list[ExponentiatedPauliTerm]:
+        """Greedily remove redundant refined terms while preserving the target matrix."""
+        if len(refined) <= 1:
+            return refined
+
+        prune_tol = max(1e-9, 1e3 * atol)
+        current = [ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=term.angle) for term in refined]
+
+        while True:
+            label_counts: dict[str, int] = {}
+            candidate_labels = [self._pauli_map_to_label(term.pauli_term, exponent.num_qubits) for term in current]
+            for label in candidate_labels:
+                label_counts[label] = label_counts.get(label, 0) + 1
+
+            duplicate_indices = [i for i, label in enumerate(candidate_labels) if label_counts[label] > 1]
+            if not duplicate_indices:
+                return current
+
+            best_terms: list[ExponentiatedPauliTerm] | None = None
+            best_norm: float | None = None
+            current_angles = np.asarray([term.angle for term in current], dtype=float)
+
+            for remove_idx in duplicate_indices:
+                trial_terms = current[:remove_idx] + current[remove_idx + 1 :]
+                trial_initial = np.delete(current_angles, remove_idx)
+                try:
+                    result, residual_norm = self._solve_refined_angles(
+                        exponent=exponent,
+                        target=target,
+                        terms=trial_terms,
+                        initial=trial_initial,
+                        angle_tol=angle_tol,
+                        max_nfev=100,
+                    )
+                except Exception:
+                    continue
+
+                if not result.success or residual_norm > prune_tol:
+                    continue
+
+                pruned_terms = []
+                for term, angle in zip(trial_terms, result.x, strict=True):
+                    if abs(angle) <= angle_tol:
+                        continue
+                    pruned_terms.append(ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=float(angle)))
+
+                if best_terms is None or residual_norm < best_norm:
+                    best_terms = pruned_terms
+                    best_norm = residual_norm
+
+            if best_terms is None:
+                return current
+            current = best_terms
 
     @staticmethod
     def _pauli_map_to_label(pauli_term: dict[int, str], num_qubits: int) -> str:

@@ -318,6 +318,14 @@ class TestZassenhaus:
 
         assert np.linalg.norm(approx - exact, ord=2) < 1e-6
 
+    def test_h2_iqpe_like_step_schedule_is_compacted(self):
+        qubit_hamiltonian = _h2_sto3g_qubit_hamiltonian()
+        builder = Zassenhaus(order=4, num_divisions=640, time=32.0, power=64, power_strategy="rescale")
+        container = builder.run(qubit_hamiltonian).get_container()
+
+        assert isinstance(container, PauliProductFormulaContainer)
+        assert len(container.step_terms) <= 47
+
     def test_heisenberg_acceptance(self):
         grouped = _four_site_open_heisenberg(include_term_groups=True)
         ungrouped = _four_site_open_heisenberg(include_term_groups=False)

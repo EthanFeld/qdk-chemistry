@@ -177,6 +177,7 @@ As with Trotter-Suzuki, the total evolution time can be split into ``num_divisio
 When a :class:`~qdk_chemistry.data.QubitHamiltonian` carries a populated ``term_partition``, Zassenhaus consumes the same grouped schedule described below and applies the correction terms between group aggregates.
 
 Order 4 uses a symmetric split for the quadratic correction so the generated Pauli rotation schedule remains time-reversal symmetric, while higher-order nested commutators are emitted in matrix order.
+The implementation then locally refines those correction angles on the existing split schedule, greedily prunes redundant duplicate-bearing rotations when the exact matrix can still be recovered, and finally fuses duplicate Pauli rotations inside consecutive commuting runs.
 
 .. rubric:: Settings
 
@@ -196,6 +197,12 @@ Order 4 uses a symmetric split for the quadratic correction so the generated Pau
    * - ``weight_threshold``
      - float
      - Absolute threshold used to prune small Pauli coefficients in grouped sums and nested commutators. Default is 1e-12.
+   * - ``merge_duplicate_terms``
+     - bool
+     - If ``True`` (default), fuse identical Pauli terms inside consecutive commuting runs to reduce circuit depth exactly.
+   * - ``commutation_type``
+     - str
+     - Commutation check used when fusing duplicates: ``"general"`` (default) or ``"qubit_wise"``.
 
 
 Consuming term partitions
