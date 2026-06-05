@@ -331,7 +331,7 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         atol: float,
     ) -> list[ExponentiatedPauliTerm]:
         """Exponentiate one commuting anti-Hermitian group into Pauli rotations."""
-        angle_tol = min(atol, 100 * np.finfo(float).eps)
+        angle_tol = max(atol, 100 * np.finfo(float).eps)
         factors: list[ExponentiatedPauliTerm] = []
         for subgroup in group:
             for label, coeff in zip(subgroup.pauli_strings, subgroup.coefficients, strict=True):
@@ -366,7 +366,7 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         if exponent.num_qubits > 4 or len(terms) > 64:
             return terms
 
-        angle_tol = min(atol, 100 * np.finfo(float).eps)
+        angle_tol = max(atol, 100 * np.finfo(float).eps)
         target = scipy.linalg.expm(time_scale * exponent.to_matrix())
         candidate_labels = list(exponent.pauli_strings) + list(reversed(exponent.pauli_strings))
         candidate_terms = [
@@ -400,10 +400,25 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
                 gtol=1e-12,
                 max_nfev=200,
             )
-        except Exception:
+        except Exception as exc:
+            Logger.warn(
+                "Zassenhaus correction refinement failed; using provisional symmetric split instead. "
+                f"Reason: {type(exc).__name__}: {exc}"
+            )
             return terms
 
-        if not result.success or np.linalg.norm(_residual(result.x)) > 1e-7:
+        residual_norm = np.linalg.norm(_residual(result.x))
+        if not result.success:
+            Logger.warn(
+                "Zassenhaus correction refinement did not converge; using provisional symmetric split instead. "
+                f"Status={result.status}, message={result.message!r}."
+            )
+            return terms
+        if residual_norm > 1e-7:
+            Logger.warn(
+                "Zassenhaus correction refinement residual too large; using provisional symmetric split instead. "
+                f"Residual={residual_norm:.3e}."
+            )
             return terms
 
         refined: list[ExponentiatedPauliTerm] = []

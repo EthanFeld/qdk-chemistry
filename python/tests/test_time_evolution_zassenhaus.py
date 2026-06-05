@@ -249,6 +249,16 @@ class TestZassenhaus:
         assert len(container.step_terms) == 2
         assert np.linalg.norm(_container_to_matrix(container) - _exact_matrix(hamiltonian, 0.2), ord=2) < 1e-12
 
+    def test_antihermitian_group_tolerates_small_real_noise_within_threshold(self):
+        builder = Zassenhaus(order=4, time=0.1, weight_threshold=1e-12)
+        antihermitian_group = QubitHamiltonian(pauli_strings=["X"], coefficients=np.array([5e-13 + 1j]))
+
+        terms = builder._exponentiate_antihermitian_group([antihermitian_group], time_scale=1.0, atol=1e-12)
+
+        assert len(terms) == 1
+        assert terms[0].pauli_term == {0: "X"}
+        assert np.isclose(terms[0].angle, -1.0, atol=1e-12)
+
     def test_non_hermitian_rejected(self):
         hamiltonian = QubitHamiltonian(pauli_strings=["X"], coefficients=np.array([1.0 + 0.25j]))
         with pytest.raises(ValueError, match="Non-Hermitian"):
