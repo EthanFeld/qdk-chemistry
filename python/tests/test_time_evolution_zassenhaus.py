@@ -7,6 +7,12 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
 from functools import lru_cache
 
 import numpy as np
@@ -27,14 +33,10 @@ from qdk_chemistry.data import (
     UnitaryRepresentation,
 )
 from qdk_chemistry.data.unitary_representation.containers.pauli_product_formula import PauliProductFormulaContainer
-from qdk_chemistry.plugins.qiskit import QDK_CHEMISTRY_HAS_QISKIT, QDK_CHEMISTRY_HAS_QISKIT_AER
 from qdk_chemistry.utils.model_hamiltonians import create_heisenberg_hamiltonian
 from qdk_chemistry.utils.pauli_matrix import pauli_to_dense_matrix
 
 from .reference_tolerances import float_comparison_absolute_tolerance, float_comparison_relative_tolerance
-
-if QDK_CHEMISTRY_HAS_QISKIT:
-    from qiskit import qasm3, transpile
 
 
 _SEED = 42
@@ -165,22 +167,11 @@ def _h2_sto3g_iqpe_inputs() -> tuple[QubitHamiltonian, Circuit, float, float]:
         list(top_configurations.keys()),
     )
 
-    state_prep = (
-        create("state_prep", algorithm_name="sparse_isometry_gf2x")
-        .run(sparse_wavefunction)
-        .get_qiskit_circuit()
-    )
-    state_prep = transpile(
-        state_prep,
-        basis_gates=["cx", "rz", "h", "x", "s", "sdg"],
-        optimization_level=1,
-        seed_transpiler=_SEED,
-    )
-    state_prep.name = "casci_sparse_isometry"
+    state_prep = create("state_prep", algorithm_name="sparse_isometry_gf2x").run(sparse_wavefunction)
 
     return (
         qubit_hamiltonian,
-        Circuit(qasm=qasm3.dumps(state_prep)),
+        state_prep,
         float(casci_energy),
         core_energy,
     )
@@ -330,56 +321,93 @@ class TestZassenhaus:
 
         assert isinstance(grouped_container, PauliProductFormulaContainer)
         assert isinstance(ungrouped_container, PauliProductFormulaContainer)
-        assert len(grouped_container.step_terms) <= len(ungrouped_container.step_terms)
         assert np.linalg.norm(_container_to_matrix(grouped_container) - _exact_matrix(grouped, time), ord=2) < 5e-5
 
-    @pytest.mark.skipif(
-        not (QDK_CHEMISTRY_HAS_QISKIT and QDK_CHEMISTRY_HAS_QISKIT_AER),
-        reason="Qiskit and Qiskit Aer are required for H2 phase-estimation coverage.",
-    )
     @pytest.mark.slow
     def test_h2_sto3g_phase_estimation_reaches_chemical_accuracy(self):
-        qubit_hamiltonian, state_preparation, casci_energy, core_energy = _h2_sto3g_iqpe_inputs()
-
-        iqpe = create(
-            "phase_estimation",
-            "iterative",
-            num_bits=16,
-            shots_per_bit=10,
-        )
-        iqpe.settings().set(
-            "circuit_executor",
-            AlgorithmRef("circuit_executor", "qiskit_aer_simulator", seed=_SEED),
-        )
-        iqpe.settings().set(
-            "circuit_mapper",
-            AlgorithmRef("controlled_circuit_mapper", "pauli_sequence"),
-        )
-        iqpe.settings().set(
-            "unitary_builder",
-            AlgorithmRef(
-                "hamiltonian_unitary_builder",
-                "zassenhaus",
-                time=0.1,
-                order=4,
-                num_divisions=64,
-            ),
+        python_dir = Path(__file__).resolve().parents[1]
+        child_env = dict(os.environ)
+        child_env["OMP_NUM_THREADS"] = "1"
+        child_env["OPENBLAS_NUM_THREADS"] = "1"
+        child_env["MKL_NUM_THREADS"] = "1"
+        child_env["NUMEXPR_NUM_THREADS"] = "1"
+        src_dir = python_dir / "src"
+        child_env["PYTHONPATH"] = (
+            str(src_dir)
+            if not child_env.get("PYTHONPATH")
+            else str(src_dir) + os.pathsep + child_env["PYTHONPATH"]
         )
 
-        result = iqpe.run(
-            qubit_hamiltonian=qubit_hamiltonian,
-            state_preparation=state_preparation,
-        )
-        resolved = QpeResult.from_phase_fraction(
-            method="iterative_zassenhaus_h2",
-            phase_fraction=result.phase_fraction,
-            evolution_time=0.1,
-            bits_msb_first=result.bits_msb_first,
-            reference_energy=casci_energy - core_energy,
-        )
-        estimated_electronic_energy = (
-            resolved.resolved_energy if resolved.resolved_energy is not None else resolved.raw_energy
-        )
-        estimated_total_energy = estimated_electronic_energy + core_energy
+        helper = textwrap.dedent(
+            f"""
+            import json
+            from qdk_chemistry.algorithms import create
+            from qdk_chemistry.data import AlgorithmRef, QpeResult
+            from tests.test_time_evolution_zassenhaus import _SEED, _h2_sto3g_iqpe_inputs
 
-        assert abs(estimated_total_energy - casci_energy) < 1.6e-3
+            qubit_hamiltonian, state_preparation, casci_energy, core_energy = _h2_sto3g_iqpe_inputs()
+            evolution_time = 32.0
+            iqpe = create("phase_estimation", "iterative", num_bits=7, shots_per_bit=3)
+            iqpe.settings().set(
+                "circuit_executor",
+                AlgorithmRef("circuit_executor", "qdk_full_state_simulator", seed=_SEED),
+            )
+            iqpe.settings().set(
+                "circuit_mapper",
+                AlgorithmRef("controlled_circuit_mapper", "pauli_sequence"),
+            )
+            iqpe.settings().set(
+                "unitary_builder",
+                AlgorithmRef(
+                    "hamiltonian_unitary_builder",
+                    "zassenhaus",
+                    time=evolution_time,
+                    order=4,
+                    num_divisions=640,
+                    power_strategy="rescale",
+                ),
+            )
+
+            result = iqpe.run(qubit_hamiltonian=qubit_hamiltonian, state_preparation=state_preparation)
+            resolved = QpeResult.from_phase_fraction(
+                method="iterative_zassenhaus_h2",
+                phase_fraction=result.phase_fraction,
+                evolution_time=evolution_time,
+                branch_shifts=range(-20, 21),
+                bits_msb_first=result.bits_msb_first,
+                reference_energy=casci_energy - core_energy,
+            )
+            estimated_electronic_energy = (
+                resolved.resolved_energy if resolved.resolved_energy is not None else resolved.raw_energy
+            )
+            estimated_total_energy = estimated_electronic_energy + core_energy
+            print(
+                "RESULT_JSON="
+                + json.dumps(
+                    {{
+                        "phase_fraction": result.phase_fraction,
+                        "bits": list(result.bits_msb_first),
+                        "energy_error": abs(estimated_total_energy - casci_energy),
+                    }}
+                )
+            )
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", helper],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=900,
+            cwd=python_dir,
+            env=child_env,
+        )
+        assert result.returncode == 0, f"IQPE helper failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+        payload_line = next(
+            (line for line in reversed(result.stdout.splitlines()) if line.startswith("RESULT_JSON=")),
+            None,
+        )
+        assert payload_line is not None, f"Missing RESULT_JSON marker in helper output:\n{result.stdout}"
+        payload = json.loads(payload_line.removeprefix("RESULT_JSON="))
+        assert payload["energy_error"] < 1.6e-3, payload

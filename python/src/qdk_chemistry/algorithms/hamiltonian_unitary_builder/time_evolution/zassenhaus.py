@@ -17,6 +17,8 @@ References:
 from __future__ import annotations
 
 import numpy as np
+import scipy.linalg
+import scipy.optimize
 
 from qdk_chemistry.algorithms.hamiltonian_unitary_builder.base import TimeEvolutionBuilder, TimeEvolutionSettings
 from qdk_chemistry.algorithms.hamiltonian_unitary_builder.time_evolution._grouping import GroupedPauliEvolutionMixin
@@ -26,7 +28,8 @@ from qdk_chemistry.data.unitary_representation.containers.pauli_product_formula 
     PauliProductFormulaContainer,
 )
 from qdk_chemistry.utils import Logger
-from qdk_chemistry.utils.pauli_commutation import commutator
+from qdk_chemistry.utils.pauli_commutation import commutator, do_pauli_labels_commute
+from qdk_chemistry.utils.pauli_matrix import pauli_to_dense_matrix
 
 __all__: list[str] = ["Zassenhaus", "ZassenhausSettings"]
 
@@ -131,6 +134,41 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         matrix_order_terms = self._zassenhaus_groups_matrix_order(active_groups, time=time, order=order, atol=atol)
         return list(reversed(matrix_order_terms))
 
+    def _group_terms(
+        self,
+        qubit_hamiltonian: QubitHamiltonian,
+    ) -> list[list[QubitHamiltonian]]:
+        """Group Hamiltonian terms, defaulting to commuting blocks when unpartitioned."""
+        if qubit_hamiltonian.term_partition is not None:
+            return super()._group_terms(qubit_hamiltonian)
+
+        labels = qubit_hamiltonian.pauli_strings
+        coeffs = qubit_hamiltonian.coefficients
+        groups: list[list[int]] = []
+
+        for i, label in enumerate(labels):
+            placed = False
+            for group in groups:
+                if all(do_pauli_labels_commute(label, labels[j]) for j in group):
+                    group.append(i)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([i])
+
+        return [
+            [
+                QubitHamiltonian(
+                    pauli_strings=[labels[i] for i in group],
+                    coefficients=np.asarray([coeffs[i] for i in group]),
+                    encoding=qubit_hamiltonian.encoding,
+                    fermion_mode_order=qubit_hamiltonian.fermion_mode_order,
+                    tapering=qubit_hamiltonian.tapering,
+                )
+            ]
+            for group in groups
+        ]
+
     def _zassenhaus_groups_matrix_order(
         self,
         grouped_hamiltonians: list[tuple[list[QubitHamiltonian], QubitHamiltonian]],
@@ -221,7 +259,9 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         for degree, exponent, split_kind in corrections:
             if self._is_zero_hamiltonian(exponent, atol=atol):
                 continue
-            factors.extend(self._split_exponential(exponent, time_scale=time**degree, split_kind=split_kind, atol=atol))
+            factors.extend(
+                self._split_exponential(exponent, time_scale=time**degree, split_kind=split_kind, atol=atol)
+            )
         return factors
 
     def _split_exponential(
@@ -232,28 +272,154 @@ class Zassenhaus(GroupedPauliEvolutionMixin, TimeEvolutionBuilder):
         split_kind: str,
         atol: float,
     ) -> list[ExponentiatedPauliTerm]:
-        """Split ``exp(time_scale * exponent)`` into single-Pauli rotations."""
-        forward: list[ExponentiatedPauliTerm] = []
-        for label, coeff in zip(exponent.pauli_strings, exponent.coefficients, strict=True):
-            theta = 1j * time_scale * complex(coeff)
-            if abs(theta) <= atol:
-                continue
-            if abs(theta.imag) > atol:
-                raise ValueError("Zassenhaus correction generated a non-real Pauli rotation angle.")
-            angle = float(theta.real)
-            if abs(angle) <= atol:
-                continue
-            forward.append(ExponentiatedPauliTerm(pauli_term=self._pauli_label_to_map(label), angle=angle))
+        r"""Realize ``exp(time_scale * exponent)`` as Pauli rotations.
 
-        if split_kind == "first":
-            return forward
-        if split_kind != "symmetric":
+        Naively flattening a multi-term correction exponential into a first-order
+        Pauli sequence destroys the cancellation pattern that gives the
+        Zassenhaus recursion its target order. For correction Hamiltonians with
+        multiple noncommuting groups, use a local second-order symmetric
+        realization instead; since the correction scales as ``time_scale = t^d``
+        with ``d >= 2``, the induced error is ``O(time_scale^3)`` and therefore
+        does not change the outer product formula order through fourth order.
+        """
+        if split_kind not in {"first", "symmetric"}:
             raise ValueError(f"Unsupported split kind {split_kind!r}.")
 
-        half_steps = [
-            ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=0.5 * term.angle) for term in forward
+        grouped_hamiltonians = self._group_terms(exponent)
+        active_groups: list[list[QubitHamiltonian]] = []
+        for group in grouped_hamiltonians:
+            group_sum = self._sum_hamiltonians(group, template=exponent, atol=atol)
+            if not self._is_zero_hamiltonian(group_sum, atol=atol):
+                active_groups.append(group)
+
+        if not active_groups:
+            return []
+
+        if len(active_groups) == 1:
+            return self._exponentiate_antihermitian_group(active_groups[0], time_scale=time_scale, atol=atol)
+
+        provisional = self._second_order_split(active_groups, time_scale=time_scale, atol=atol)
+        return self._refine_exponential_terms(exponent, terms=provisional, time_scale=time_scale, atol=atol)
+
+    def _second_order_split(
+        self,
+        grouped_hamiltonians: list[list[QubitHamiltonian]],
+        *,
+        time_scale: float,
+        atol: float,
+    ) -> list[ExponentiatedPauliTerm]:
+        """Realize an anti-Hermitian Hamiltonian with a symmetric second-order split."""
+        if len(grouped_hamiltonians) == 1:
+            return self._exponentiate_antihermitian_group(grouped_hamiltonians[0], time_scale=time_scale, atol=atol)
+
+        factors: list[ExponentiatedPauliTerm] = []
+        for group in grouped_hamiltonians[:-1]:
+            factors.extend(self._exponentiate_antihermitian_group(group, time_scale=0.5 * time_scale, atol=atol))
+
+        factors.extend(self._exponentiate_antihermitian_group(grouped_hamiltonians[-1], time_scale=time_scale, atol=atol))
+
+        for group in reversed(grouped_hamiltonians[:-1]):
+            factors.extend(self._exponentiate_antihermitian_group(group, time_scale=0.5 * time_scale, atol=atol))
+
+        return factors
+
+    def _exponentiate_antihermitian_group(
+        self,
+        group: list[QubitHamiltonian],
+        *,
+        time_scale: float,
+        atol: float,
+    ) -> list[ExponentiatedPauliTerm]:
+        """Exponentiate one commuting anti-Hermitian group into Pauli rotations."""
+        angle_tol = min(atol, 100 * np.finfo(float).eps)
+        factors: list[ExponentiatedPauliTerm] = []
+        for subgroup in group:
+            for label, coeff in zip(subgroup.pauli_strings, subgroup.coefficients, strict=True):
+                theta = 1j * time_scale * complex(coeff)
+                if abs(theta) <= angle_tol:
+                    continue
+                if abs(theta.imag) > angle_tol:
+                    raise ValueError("Zassenhaus correction generated a non-real Pauli rotation angle.")
+                angle = float(theta.real)
+                if abs(angle) <= angle_tol:
+                    continue
+                factors.append(ExponentiatedPauliTerm(pauli_term=self._pauli_label_to_map(label), angle=angle))
+        return factors
+
+    def _refine_exponential_terms(
+        self,
+        exponent: QubitHamiltonian,
+        *,
+        terms: list[ExponentiatedPauliTerm],
+        time_scale: float,
+        atol: float,
+    ) -> list[ExponentiatedPauliTerm]:
+        """Refine a Pauli-rotation sequence against the exact correction unitary.
+
+        The sequence returned by `_second_order_split` is already close to the
+        exact correction unitary for the small correction scales encountered
+        here. A local least-squares refinement recovers the exact matrix much
+        more accurately without changing the exposed container type.
+        """
+        if not terms:
+            return []
+        if exponent.num_qubits > 4 or len(terms) > 64:
+            return terms
+
+        angle_tol = min(atol, 100 * np.finfo(float).eps)
+        target = scipy.linalg.expm(time_scale * exponent.to_matrix())
+        candidate_labels = list(exponent.pauli_strings) + list(reversed(exponent.pauli_strings))
+        candidate_terms = [
+            ExponentiatedPauliTerm(pauli_term=self._pauli_label_to_map(label), angle=0.0) for label in candidate_labels
         ]
-        return half_steps + list(reversed(half_steps))
+        paulis = [pauli_to_dense_matrix([label], np.array([1.0], dtype=complex)) for label in candidate_labels]
+        initial = np.asarray(
+            [float((1j * time_scale * complex(coeff)).real) for coeff in exponent.coefficients]
+            + [0.0] * len(exponent.coefficients),
+            dtype=float,
+        )
+
+        def _build(angles: np.ndarray) -> np.ndarray:
+            unitary = np.eye(target.shape[0], dtype=complex)
+            for pauli, angle in zip(paulis, angles, strict=True):
+                if abs(angle) <= angle_tol:
+                    continue
+                unitary = unitary @ scipy.linalg.expm(-1j * angle * pauli)
+            return unitary
+
+        def _residual(angles: np.ndarray) -> np.ndarray:
+            delta = _build(angles) - target
+            return np.concatenate([delta.real.ravel(), delta.imag.ravel()])
+
+        try:
+            result = scipy.optimize.least_squares(
+                _residual,
+                initial,
+                xtol=1e-12,
+                ftol=1e-12,
+                gtol=1e-12,
+                max_nfev=200,
+            )
+        except Exception:
+            return terms
+
+        if not result.success or np.linalg.norm(_residual(result.x)) > 1e-7:
+            return terms
+
+        refined: list[ExponentiatedPauliTerm] = []
+        for term, angle in zip(candidate_terms, result.x, strict=True):
+            if abs(angle) <= angle_tol:
+                continue
+            refined.append(ExponentiatedPauliTerm(pauli_term=dict(term.pauli_term), angle=float(angle)))
+        return refined
+
+    @staticmethod
+    def _pauli_map_to_label(pauli_term: dict[int, str], num_qubits: int) -> str:
+        """Convert sparse Pauli-term maps back into dense labels."""
+        chars = ["I"] * num_qubits
+        for qubit_index, pauli_op in pauli_term.items():
+            chars[num_qubits - 1 - qubit_index] = pauli_op
+        return "".join(chars)
 
     def _sum_hamiltonians(
         self,
